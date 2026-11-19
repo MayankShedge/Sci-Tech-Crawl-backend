@@ -10,7 +10,11 @@ import nltk
 from nltk.corpus import stopwords
 import string
 from bson import ObjectId
-import os # Import the os module to access environment variables
+import os
+
+# --- NEW - Import the new modules ---
+from googlesearch import search
+from processing_pipeline import process_and_store_url # Import our new pipeline function
 
 # --- One-time Setup ---
 nltk.download("punkt", quiet=True)
@@ -18,11 +22,9 @@ nltk.download("stopwords", quiet=True)
 
 # Initialize Flask app
 app = Flask(__name__)
-CORS(app)  # Allow requests from your React frontend
+CORS(app) # Allow requests from your React frontend
 
 # --- Database and Model Connection ---
-# Get the MongoDB connection string from an environment variable
-# Provide a default local connection string for development
 MONGO_URI = os.environ.get("MONGO_URI", "mongodb://localhost:27017/")
 
 try:
@@ -30,13 +32,24 @@ try:
     client = MongoClient(MONGO_URI)
     db = client["knowledge_base"]
     collection = db["Summaries"]
-    # Test the connection
     client.server_info() 
     print("Successfully connected to models and database.")
 except Exception as e:
     print(f"Error during initialization: {e}")
 
-# --- Helper Functions ---
+# --- NEW - Function to search Google ---
+def search_google_for_urls(query, num_results=3):
+    """Searches Google and returns a list of top URLs."""
+    try:
+        print(f"Performing Google search for: {query}")
+        # We use tld="com" for google.com, stop=num_results to limit results
+        search_results = search(query, tld="com", num=num_results, stop=num_results, pause=2.0)
+        return list(search_results)
+    except Exception as e:
+        print(f"An error occurred during Google search: {e}")
+        return []
+
+# --- Helper Functions (Mostly Unchanged) ---
 
 def serialize_document(doc):
     """Safely converts MongoDB document to a JSON-serializable format."""
@@ -71,10 +84,9 @@ def fetch_links_from_db(keywords, max_results=20):
             matched_ids.add(doc['_id'])
     return matched_documents
 
-# --- Ranking Logic Functions ---
+# --- Ranking Logic Functions (Unchanged) ---
 
 def bm25_ranking(query, documents):
-    """Ranks documents using BM25-like TF-IDF scores."""
     if not documents: return documents
     contents = [doc.get("summary", "") or doc.get("annotations", "") for doc in documents]
     vectorizer = TfidfVectorizer().fit(contents)
@@ -86,7 +98,6 @@ def bm25_ranking(query, documents):
     return documents
 
 def vector_ranking(query, documents):
-    """Ranks documents based on semantic vector similarity."""
     if not documents: return documents
     query_embedding = model.encode(query)
     for doc in documents:
@@ -97,7 +108,6 @@ def vector_ranking(query, documents):
     return documents
 
 def reciprocal_rank_fusion(documents, k=60):
-    """Combines scores from different ranking methods."""
     if not documents: return []
     bm25_sorted = sorted(documents, key=lambda x: x.get("bm25_score", 0), reverse=True)
     vector_sorted = sorted(documents, key=lambda x: x.get("vector_score", 0), reverse=True)
@@ -108,7 +118,7 @@ def reciprocal_rank_fusion(documents, k=60):
         rrf_scores[doc['_id']] += 1 / (k + rank + 1)
     return sorted(documents, key=lambda x: rrf_scores[x['_id']], reverse=True)
 
-# --- Main API Endpoint ---
+# --- Main API Endpoint (UPDATED) ---
 
 @app.route("/rankDocuments", methods=["POST"])
 def rank_documents_endpoint():
@@ -116,21 +126,41 @@ def rank_documents_endpoint():
     query = data.get("query")
     if not query:
         return jsonify({"error": "Query is required"}), 400
+    
     try:
         keywords = preprocess_query(query)
         documents = fetch_links_from_db(keywords)
+
+        # --- THIS IS THE NEW "LEARN-ON-THE-FLY" LOGIC BLOCK ---
         if not documents:
-            return jsonify({"results": []})
+            print(f"No results found for '{query}'. Fetching from Google...")
+            
+            # 1. Search Google for the query
+            new_urls = search_google_for_urls(query, num_results=3)
+
+            # 2. Process and add the new URLs to the database
+            if new_urls:
+                for url in new_urls:
+                    # This function comes from our new processing_pipeline.py
+                    process_and_store_url(url)
+                
+                # 3. Fetch from the database AGAIN to get the new results
+                print("Re-fetching from database with new content...")
+                documents = fetch_links_from_db(keywords)
+        # --- END OF NEW LOGIC BLOCK ---
+
+        if not documents:
+            return jsonify({"results": [], "message": "No relevant documents found."})
+        
         bm25_results = bm25_ranking(query, documents)
         vector_results = vector_ranking(query, bm25_results)
         final_results = reciprocal_rank_fusion(vector_results)
+        
         serialized_results = [serialize_document(doc) for doc in final_results]
         return jsonify({"results": serialized_results[:10]})
-    except Exception as e:
-        print(f"An error occurred: {e}")
-        return jsonify({"error": "An internal server error occurred."}), 500
 
-# This part is for local development. Render will use Gunicorn to run the app.
+    except Exception as e:
+        print(f"An error occurred in the main endpoint: {e}")
+        return jsonify({"error": "An internal server error occurred."}), 500
 if __name__ == "__main__":
     app.run(port=5000, debug=True)
-
